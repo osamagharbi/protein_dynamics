@@ -14,6 +14,8 @@ Held-out frames: python eval_heldout.py --method flow --only <case>  (calls run_
     python run_flow.py --seed 1 --tag _s1              # second seed
     python run_flow.py --set shape_model.width=256 --set dyn_steps=20000
     python run_flow.py --check                         # validate data, print the plan, no GPU
+    python run_flow.py --variant local --tag _vlocal --stages cache shape encode eval
+                                                       # Stage-1 variant (VARIANTS), no Stage 2
 Every stage resumes from its checkpoint; --stop-after-minutes ends a link cleanly with exit
 code 3 (the chained Slurm job continues). Run name = "flow" + tag; outputs in exp/flow/<run>/.
 """
@@ -46,6 +48,13 @@ DEFAULTS = dict(
     resolution=128, metric_workers=8, n_samples=4, flow_steps=32, ctx_test=12, seq_batch=16,
     eval_max_frames=0,
 )
+# Named Stage-1 variants (--variant NAME, run tag must contain _vNAME).  Kept out of DEFAULTS so
+# that the checkpoints of the original runs still match their settings on resume.
+VARIANTS = {
+    # locality prior in every attention, one radius per head, geometric 0.1 .. 0.5 (anchor spacing
+    # ~0.17): tokens describe their own surface patch, queries read nearby tokens
+    "local": {"shape_model": {"local_radii": [round(0.1 * 5 ** (i / 7), 4) for i in range(8)]}},
+}
 SMOKE = {"k": 64, "n_enc": 1024, "q_surf": 1024, "q_local": 1024, "q_global": 128,
          "shape_model.width": 64, "shape_model.heads": 4, "shape_model.enc_layers": 2,
          "shape_model.dec_layers": 2, "shape_steps": 200, "shape_batch": 2, "shape_warmup": 20,
@@ -76,6 +85,15 @@ def build_config(args):
     if args.smoke:
         for k, v in SMOKE.items():
             set_key(cfg, k, v)
+    if args.variant:
+        if f"_v{args.variant}" not in args.tag:
+            raise SystemExit(f"--variant {args.variant} needs a run tag containing _v{args.variant} "
+                             f"(got {args.tag!r}), so variant runs never share a run directory")
+        for group, values in VARIANTS[args.variant].items():
+            cfg[group].update(copy.deepcopy(values))
+        if args.smoke and "local_radii" in cfg["shape_model"]:      # smoke model has 4 heads
+            r = cfg["shape_model"]["local_radii"]
+            cfg["shape_model"]["local_radii"] = r[::len(r) // cfg["shape_model"]["heads"]]
     for item in args.set or []:
         key, _, val = item.partition("=")
         set_key(cfg, key, parse_value(val))
@@ -111,6 +129,7 @@ def main():
     ap.add_argument("--only", nargs="+", choices=list(CASES), help="cases (default: every prepared dataset)")
     ap.add_argument("--tag", default="", help="run-name suffix, e.g. _s1")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--variant", choices=sorted(VARIANTS), help="named Stage-1 variant (VARIANTS)")
     ap.add_argument("--smoke", action="store_true", help="tiny model / few steps plumbing test")
     ap.add_argument("--stages", nargs="+", default=["cache", "shape", "encode", "eval", "dynamics"],
                     choices=["cache", "shape", "encode", "eval", "dynamics"])

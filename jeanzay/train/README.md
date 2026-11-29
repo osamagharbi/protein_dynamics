@@ -115,4 +115,18 @@ cd MAMBA-DSR && python eval_heldout.py --report      # MAMBA-Flow rows next to M
   (one sample), `MAMBA-Flow [ref]` (latent baseline only: what Stage 2 adds is the
   difference), `MAMBA-Flow [AE]` (oracle: the held-out frame itself encoded and decoded =
   ceiling of Stage 1; not a prediction). Paired tests include MAMBA-Flow vs DSR, vs MAMBA-DSR,
-  vs its [ref] and vs the copy baselines.
+  vs its [ref] and vs the copy baselines. `[ctx-mean]` / `[case-mean]` decode the mean latent
+  of the context frames / of all training frames (Stage 1 only): if MAMBA-Flow ~ these, Stage 2
+  only learned an average shape.
+* Stage-1 variants (`VARIANTS` in `run_flow.py`, run tag `_v<name>`), trained and judged
+  without Stage 2 -- the held-out evaluation then reports only the Stage-1 rows ([AE],
+  [ctx-mean], [case-mean]) and `--report` adds "Stage-1 variants vs the original Stage 1":
+
+  ```bash
+  METHOD=flow VARIANT=local FLOW_STAGES="cache+shape+encode+eval" ./jeanzay/train/submit.sh
+  VARIANT=local METHOD=flow ./jeanzay/train/submit_heldout.sh     # after flow_all_vlocal is DONE
+  ```
+  `local` = a distance prior -d^2/(2 r_h^2) in every attention (radii 0.1..0.5 per head, anchors
+  ~0.17 apart), so tokens describe local surface patches (~+20% time per step). To train
+  Stage 2 on top of a variant later: `rm jeanzay/train/state/flow_all_vlocal/DONE`, then submit
+  again with `dynamics` added to FLOW_STAGES (Stage 1 is found complete and skipped).

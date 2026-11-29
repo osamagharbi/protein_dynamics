@@ -63,7 +63,7 @@ print(hdr); print("-" * len(hdr))
 totals = {"DONE": 0, "FAILED": 0, "active": 0, "waiting": 0}
 for name in names:
     method, rest = name.split("_", 1)
-    tag = re.search(r"(_s\d+)?(_smoke)?$", rest).group(0)
+    tag = re.search(r"(_s\d+)?(_v[a-z0-9]+)?(_smoke)?$", rest).group(0)
     case = rest[: len(rest) - len(tag)] if tag else rest
     q = queue.get(name, {"RUNNING": 0, "PENDING": 0})
     jobs = f"{q['RUNNING']}/{q['PENDING']}"
@@ -87,7 +87,7 @@ for name in names:
         if n_ev:
             ev_txt = str(n_ev)
         sums = [next(csv.DictReader(f.open())) for f in (exp / "flow_summary").glob(f"*{tag}.csv")
-                if re.fullmatch(r"(.+?)" + re.escape(tag), f.stem) and (tag or not re.search(r"_s\d+$|_smoke$", f.stem))]
+                if re.fullmatch(r"(.+?)" + re.escape(tag), f.stem) and (tag or not re.search(r"_s\d+$|_v[a-z0-9]+$|_smoke$", f.stem))]
         if sums:
             res = f"IoU {sum(float(r['iou_mean']) for r in sums) / len(sums):.4f} (mean of {len(sums)} cases)"
     elif method == "mamba":
@@ -151,8 +151,8 @@ if heldout:
         q = queue.get(name, {"RUNNING": 0, "PENDING": 0})
         rest = name[len("heldout_"):]
         if rest.startswith("flow_"):
-            m = re.fullmatch(r"(.+?)(_s\d+)?(_smoke)?", rest[len("flow_"):])
-            case, tag = m.group(1), (m.group(2) or "") + (m.group(3) or "")
+            m = re.fullmatch(r"(.+?)(_s\d+)?(_v[a-z0-9]+)?(_smoke)?", rest[len("flow_"):])
+            case, tag = m.group(1), "".join(g or "" for g in m.groups()[1:])
             d = recon / f"MAMBA-Flow_{case}_flow{tag}_heldout" / "frame_results"
             n = len(list(d.glob("*.json"))) if d.is_dir() else 0
         elif rest.startswith("dsr_"):

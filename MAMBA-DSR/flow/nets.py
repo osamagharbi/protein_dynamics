@@ -27,12 +27,24 @@ import torch.utils.checkpoint
 HAS_SDPA = hasattr(F, "scaled_dot_product_attention")
 
 
-def attention(q, k, v, twice_differentiable=False):
-    """q (B, H, Lq, D), k/v (B, H, Lk, D) -> (B, H, Lq, D)."""
+def attention(q, k, v, twice_differentiable=False, bias=None):
+    """q (B, H, Lq, D), k/v (B, H, Lk, D) -> (B, H, Lq, D); bias: additive logits (B, H, Lq, Lk)."""
+    if bias is not None:
+        bias = bias.to(q.dtype)
     if HAS_SDPA and not twice_differentiable:
-        return F.scaled_dot_product_attention(q, k, v)
-    w = torch.softmax(torch.matmul(q * q.shape[-1] ** -0.5, k.transpose(-2, -1)), dim=-1)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+    logits = torch.matmul(q * q.shape[-1] ** -0.5, k.transpose(-2, -1))
+    w = torch.softmax(logits if bias is None else logits + bias, dim=-1)
     return torch.matmul(w.to(v.dtype), v)
+
+
+def distance_bias(a, b, inv2r2):
+    """Locality prior: -|a - b|^2 / (2 r_h^2) per head h.  a (B, La, 3), b (B, Lb, 3),
+    inv2r2 (H,) = 1 / (2 r_h^2) -> (B, H, La, Lb) in float32 (differentiable in a and b)."""
+    a, b = a.float(), b.float()
+    d2 = ((a * a).sum(-1)[..., :, None] + (b * b).sum(-1)[..., None, :]
+          - 2 * torch.matmul(a, b.transpose(-2, -1))).clamp_min(0)
+    return -d2[:, None] * inv2r2[None, :, None, None]
 
 
 class Fourier(nn.Module):
@@ -62,13 +74,13 @@ class MHA(nn.Module):
         self.kv = nn.Linear(ctx_dim or dim, 2 * dim)
         self.o = nn.Linear(dim, dim)
 
-    def forward(self, x, ctx=None):
+    def forward(self, x, ctx=None, bias=None):
         ctx = x if ctx is None else ctx
         b, lq, c = x.shape
         lk = ctx.shape[1]
         q = self.q(x).view(b, lq, self.h, c // self.h).transpose(1, 2)
         k, v = self.kv(ctx).view(b, lk, 2, self.h, c // self.h).permute(2, 0, 3, 1, 4)
-        out = attention(q, k, v, self.twice)
+        out = attention(q, k, v, self.twice, bias)
         return self.o(out.transpose(1, 2).reshape(b, lq, c))
 
 
@@ -78,8 +90,8 @@ class SelfBlock(nn.Module):
         self.n1, self.attn = nn.LayerNorm(dim), MHA(dim, heads)
         self.n2, self.mlp = nn.LayerNorm(dim), mlp(dim, dropout=dropout)
 
-    def forward(self, x):
-        x = x + self.attn(self.n1(x))
+    def forward(self, x, bias=None):
+        x = x + self.attn(self.n1(x), bias=bias)
         return x + self.mlp(self.n2(x))
 
 
@@ -90,20 +102,32 @@ class CrossBlock(nn.Module):
         self.attn = MHA(dim, heads, twice_differentiable=twice_differentiable)
         self.n2, self.mlp = nn.LayerNorm(dim), mlp(dim)
 
-    def forward(self, x, ctx):
-        x = x + self.attn(self.nq(x), self.nc(ctx))
+    def forward(self, x, ctx, bias=None):
+        x = x + self.attn(self.nq(x), self.nc(ctx), bias=bias)
         return x + self.mlp(self.n2(x))
 
 
 # ----------------------------------------------------------------------------- Stage 1
 class ShapeVAE(nn.Module):
     def __init__(self, width=384, latent_dim=32, heads=8, enc_layers=6, dec_layers=6,
-                 n_freq=8, sphere_radius=0.6, query_blocks=1, head_layers=0, head_width=256):
+                 n_freq=8, sphere_radius=0.6, query_blocks=1, head_layers=0, head_width=256,
+                 local_radii=None):
         super().__init__()
         self.config = dict(width=width, latent_dim=latent_dim, heads=heads, enc_layers=enc_layers,
                            dec_layers=dec_layers, n_freq=n_freq, sphere_radius=sphere_radius,
-                           query_blocks=query_blocks, head_layers=head_layers, head_width=head_width)
+                           query_blocks=query_blocks, head_layers=head_layers, head_width=head_width,
+                           local_radii=local_radii)
         self.sphere_radius = sphere_radius
+        # local_radii (one radius per head, model units; anchors are ~0.17 apart): every attention
+        # (anchor <- points, anchor <-> anchor, query <- anchor) gets the additive prior
+        # -d^2 / (2 r_h^2), so each token describes, and each query reads, its own surface patch
+        # instead of the whole protein.  None = global attention (the original model).
+        self.local = local_radii is not None
+        if self.local:
+            if len(local_radii) != heads:
+                raise ValueError(f"local_radii needs one radius per head ({heads}), got {len(local_radii)}")
+            r = torch.tensor([float(x) for x in local_radii])
+            self.register_buffer("inv2r2", 1.0 / (2.0 * r * r), persistent=False)
         self.fourier = Fourier(n_freq)
         fd = self.fourier.out_dim
         self.point_in = nn.Linear(fd + 3, width)
@@ -132,26 +156,37 @@ class ShapeVAE(nn.Module):
     def encode(self, pts, nrm, anchors):
         """pts/nrm (B, N, 3), anchors (B, K, 3) -> mu, logvar (B, K, d)."""
         x = self.point_in(torch.cat([self.fourier(pts), nrm], dim=-1))
-        h = self.enc_cross(self.anchor_enc(self.fourier(anchors)), x)
+        cross = distance_bias(anchors, pts, self.inv2r2) if self.local else None
+        among = self._anchor_bias(anchors)
+        h = self.enc_cross(self.anchor_enc(self.fourier(anchors)), x, cross)
         for blk in self.enc_self:
-            h = blk(h)
+            h = blk(h, among)
         mu, raw = self.enc_out(h).chunk(2, dim=-1)
         # smooth clamp of log-variance to (-10, 4): unlike clamp() it never zeroes the gradient
         return mu, -3.0 + 7.0 * torch.tanh((raw + 3.0) / 7.0)
 
+    def _anchor_bias(self, anchors):
+        return distance_bias(anchors, anchors, self.inv2r2) if self.local else None
+
     def tokens(self, z, anchors):
-        """Latents (B, K, d) -> decoder tokens (B, K, C); computed once per frame."""
+        """Latents (B, K, d) -> decoder tokens (B, K, C); computed once per frame.  With
+        local_radii the anchor positions ride along as h.anchors for query()."""
         h = self.lat_in(z) + self.anchor_dec(self.fourier(anchors))
+        among = self._anchor_bias(anchors)
         for blk in self.dec_self:
-            h = blk(h)
-        return h
+            h = blk(h, among)
+        return (h, anchors) if self.local else h
 
     def query(self, h, x):
         """Signed distance at query points x (B, Q, 3) given tokens h (B, K, C) -> (B, Q)."""
+        bias = None
+        if self.local:
+            h, anchors = h
+            bias = distance_bias(x, anchors, self.inv2r2)
         fx = self.fourier(x)
         q = self.query_in(fx)
         for blk in self.query_cross:
-            q = blk(q, h)
+            q = blk(q, h, bias)
         q = self.out_norm(q)
         if len(self.head):
             q = self.head(torch.cat([q, fx.to(q.dtype)], dim=-1))

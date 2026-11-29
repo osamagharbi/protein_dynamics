@@ -18,6 +18,7 @@
 #     SMOKE=1 METHOD=flow ./jeanzay/train/submit_heldout.sh # 2 frames/split of the smoke run, dev QoS
 #     DRY=1 ./jeanzay/train/submit_heldout.sh               # print the sbatch commands only
 #  Already-finished evaluations are skipped (DONE marker), so re-running is cheap.
+#  VARIANT=local METHOD=flow ./jeanzay/train/submit_heldout.sh  # Stage-1 variant run flow_vlocal
 #  REDO=1 clears the DONE markers first (after an evaluator change; finished frames stay cached):
 #     REDO=1 METHOD=flow ./jeanzay/train/submit_heldout.sh
 #  Results:  cd MAMBA-DSR && python eval_heldout.py --report
@@ -28,6 +29,7 @@ REPO="$(cd "$HERE/../.." && pwd)"
 METHOD="${METHOD:-mamba}"; MODE="${MODE:-extrapolate}"
 SEED="${SEED:-0}"; NCHAIN="${NCHAIN:-2}"; QOS="${QOS:-qos_gpu-t3}"; TIME="${TIME:-10:00:00}"
 TAG=""; [ "$SEED" != 0 ] && TAG="_s$SEED"
+if [ -n "${VARIANT:-}" ]; then TAG="${TAG}_v$VARIANT"; fi     # MAMBA-Flow Stage-1 variant run
 if [ "$METHOD" = dsr ] || [ "$METHOD" = flow ]; then MODE=extrapolate; fi
 if [ "${SMOKE:-0}" = 1 ]; then TAG="${TAG}_smoke"; QOS=qos_gpu-dev; TIME=00:30:00; NCHAIN=1; export MAX_PER_SPLIT=2; fi
 SUFFIX=""; [ "$MODE" != extrapolate ] && SUFFIX="_$MODE"

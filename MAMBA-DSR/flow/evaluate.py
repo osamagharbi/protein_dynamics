@@ -41,6 +41,7 @@ FLOW_SUMMARY = ROOT / "exp" / "flow_summary"
 LABELS = {"ens": "MAMBA-Flow", "sample": "MAMBA-Flow [sample]", "ref": "MAMBA-Flow [ref]",
           "ae": "MAMBA-Flow [AE]", "ctxmean": "MAMBA-Flow [ctx-mean]",
           "casemean": "MAMBA-Flow [case-mean]"}
+STAGE2_KEYS = ("ens", "sample", "ref")       # rows that need Stage 2 (absent for Stage-1 variants)
 
 
 # ----------------------------------------------------------------------------- metrics pool
@@ -225,16 +226,25 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
     spec, available, train, step = case_protocol(case)
     splits, missing, _ = frame_splits(train, available, max_per_split)
     shape, _ = load_shape(run_dir)
-    dyn, dck = load_dynamics(run_dir)
-    if case not in dck["cases"]:
-        raise SystemExit(f"[heldout] {case} was not in the training set of {run_name}: {dck['cases']}")
-    bank = LatentBank(run_dir, dck["cases"], stats=dck["stats"])
-    ci = bank.cases.index(case)
-    off, n, frames = bank.off[ci], bank.n[ci], bank.frames[ci]
+    lat_path = run_dir / "latents" / f"{case}.pt"
+    if not lat_path.is_file():
+        raise SystemExit(f"[heldout] {case} was not encoded by {run_name} (no {lat_path})")
+    lat = torch.load(lat_path, map_location="cpu", weights_only=False)
+    stage1_only = not (run_dir / "dynamics" / "model_ema.pth").is_file()
+    if stage1_only:          # a Stage-1 variant: only the rows that need no Stage 2
+        print(f"[heldout] {run_name} has no Stage 2 -> Stage-1 rows only ([AE], [ctx-mean], "
+              f"[case-mean])", flush=True)
+        off, n, frames = 0, len(lat["z"]), list(lat["frames"])
+    else:
+        dyn, dck = load_dynamics(run_dir)
+        if case not in dck["cases"]:
+            raise SystemExit(f"[heldout] {case} was not in the training set of {run_name}: {dck['cases']}")
+        bank = LatentBank(run_dir, dck["cases"], stats=dck["stats"])
+        ci = bank.cases.index(case)
+        off, n, frames = bank.off[ci], bank.n[ci], bank.frames[ci]
     if frames != train:
         raise SystemExit(f"[heldout] {case}: latent frames differ from the protocol training list")
     pos = {f: j for j, f in enumerate(frames)}
-    lat = torch.load(run_dir / "latents" / f"{case}.pt", map_location="cpu", weights_only=False)
     anchors, center, s, t = lat["anchors"], lat["center"], lat["s"], lat["t"]
     c_test = min(cfg["ctx_test"], n)
     root = RECON / f"MAMBA-Flow_{case}_{run_name}_heldout"
@@ -294,7 +304,7 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
 
     # 1) Stage-2 predictions (ensemble / single sample / latent baseline)
     todo = []
-    for split, tgts, ex in seqs:
+    for split, tgts, ex in ([] if stage1_only else seqs):
         got = [_read_cache(cache / f"{split}_{f:05d}.json", fp) for f in tgts]
         for f, g in zip(tgts, got):
             if g is not None:
@@ -358,12 +368,14 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
                         store((f"base:{split}", f)))
     pool.close()
 
-    out = {label: {} for label in LABELS.values()}
+    out = {label: {} for key, label in LABELS.items() if not (stage1_only and key in STAGE2_KEYS)}
     rows = []
     for split, tgts, _ in seqs:
         for f in tgts:
-            m = dict(results[(split, f)], ae=ae_results.get(f), **base_results.get((split, f), {}))
+            m = dict(results.get((split, f), {}), ae=ae_results.get(f), **base_results.get((split, f), {}))
             for key, label in LABELS.items():
+                if stage1_only and key in STAGE2_KEYS:
+                    continue
                 out[label][(split, f)] = m.get(key) or {}
                 rows.append({"split": split, "frame_index": f, "method": label, **(m.get(key) or {})})
     write_json(root / "metrics.json", {"case": case, "run": run_name, "kind": "heldout",

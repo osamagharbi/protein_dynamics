@@ -86,7 +86,8 @@ PAIRS = [("MAMBA-DSR", "DSR"), ("MAMBA-DSR", "code-lerp"), ("code-lerp", "DSR"),
          ("MAMBA-Flow", "DSR"), ("MAMBA-Flow", "MAMBA-DSR"), ("MAMBA-Flow", "MAMBA-Flow [ref]"),
          ("MAMBA-Flow", "base"), ("MAMBA-Flow [ref]", "base"),
          ("MAMBA-Flow", "MAMBA-Flow [case-mean]"), ("MAMBA-Flow", "MAMBA-Flow [ctx-mean]"),
-         ("MAMBA-Flow [case-mean]", "base")]
+         ("MAMBA-Flow [case-mean]", "base"), ("MAMBA-Flow [AE]", "base")]
+STAGE1_LABELS = ["MAMBA-Flow [AE]", "MAMBA-Flow [ctx-mean]", "MAMBA-Flow [case-mean]"]
 SPLIT_ORDER = ["interp", "future_step", "future_raw"]
 
 
@@ -180,28 +181,40 @@ def report():
     paired_tables(rows)
 
 
+MEAN_KEYS = ("iou_mean", "chamfer_mean", "normal_consistency_mean")
+
+
+def _triple(r, keys=MEAN_KEYS):
+    return tuple(float(r.get(k, math.nan)) for k in keys)
+
+
 @functools.lru_cache(maxsize=None)
-def per_frame_iou(case, tag, method, split=None):
-    """{frame: IoU} of one held-out result, from the evaluator outputs (NaN = no mesh).
-    MAMBA-Flow predictions depend on the split's context, so they are looked up per split."""
+def per_frame_metrics(case, tag, method, split=None):
+    """{frame: (IoU, Chamfer, NC)} of one held-out result, from the evaluator outputs (NaN = no
+    mesh). MAMBA-Flow predictions depend on the split's context, so they are looked up per split."""
     try:
         if method in FLOW_LABELS:
             d = RECON / f"MAMBA-Flow_{case}_flow{tag}_heldout"
             res = json.loads((d / "metrics.json").read_text())["results"]
-            return {int(r["frame_index"]): float(r.get("iou_mean", math.nan)) for r in res
+            return {int(r["frame_index"]): _triple(r) for r in res
                     if r["method"] == method and r["split"] == split}
         if method in LABEL_SUFFIX:
             d = RECON / f"MAMBA-DSR_{case}_{case}_paper_mamba_heldout{tag}{LABEL_SUFFIX[method]}"
             res = json.loads((d / "metrics.json").read_text())["results"]
-            return {int(r["frame_index"]): float(r.get("iou_mean", math.nan)) for r in res}
+            return {int(r["frame_index"]): _triple(r) for r in res}
         if method == "DSR":
             d = RECON / f"DSR_{case}_{case}_paper_heldout{tag}"
             res = json.loads((d / "metrics.json").read_text())["results"]
-            return {int(r["frame_index"]): float(r.get("iou", math.nan)) for r in res}
-        return {int(f.stem[len("frame_"):]): float(json.loads(f.read_text())["metrics"]["iou_mean"])
+            return {int(r["frame_index"]): _triple(r, ("iou", "chamfer", "normal_consistency")) for r in res}
+        return {int(f.stem[len("frame_"):]): _triple(json.loads(f.read_text())["metrics"])
                 for f in (RECON / "heldout_baselines" / case).glob("frame_*.json")}
     except (OSError, KeyError, ValueError):
         return {}
+
+
+def per_frame_iou(case, tag, method, split=None):
+    """{frame: IoU} (see per_frame_metrics)."""
+    return {f: m[0] for f, m in per_frame_metrics(case, tag, method, split).items()}
 
 
 def paired_stats(a, b):
@@ -255,9 +268,10 @@ def seed_tables(rows):
                   f"{msd(fl) if fl else '-':>26s}")
 
     held = {}
-    for r in rows:
+    for r in rows:              # seeds of one configuration: Stage-1 variants (_v<name>) kept apart
         if r["method"] not in BASELINES:
-            held.setdefault((r["case"], r["split"], r["window"], r["method"]), []).append(float(r["iou_mean"]))
+            run = r["case"] + re.sub(r"_s\d+", "", r["tag"])
+            held.setdefault((run, r["split"], r["window"], r["method"]), []).append(float(r["iou_mean"]))
     multi = {k: v for k, v in held.items() if len(v) > 1}
     if multi:
         print("\nheld-out, IoU mean +- sd over seeds (only results with >= 2 seeds)")
@@ -292,6 +306,27 @@ def paired_tables(rows):
             d, wins, n, p = paired_stats(*zip(*pairs))
             out.append({"case": case, "tag": tag, "split": split, "window": window, "a": a, "b": b, "d": d})
             print(f"  {case + tag:24s} {split:12s} {window:6s} {a:22s} {b:22s} {d:+8.4f} {wins:4d}/{n:<3d} {fmt_p(p)}")
+
+    # Stage-1 variants (tag _v<name>): their Stage-1 rows vs the same rows of the original run
+    # (same seed, same frames) -- does the codec ceiling [AE] rise?
+    variant_rows = [(k, m) for k, m in groups.items() if re.search(r"_v[a-z0-9]+", k[1])]
+    if variant_rows:
+        print("\nStage-1 variants vs the original Stage 1 (same seed and frames; A = variant, B = original)")
+        for (case, tag, split, window), methods in sorted(
+                variant_rows, key=lambda kv: (kv[0][0], kv[0][1], SPLIT_ORDER.index(kv[0][2]), kv[0][3])):
+            orig = re.sub(r"_v[a-z0-9]+", "", tag)
+            frames = [int(f) for f in methods[next(iter(methods))]["frames"].split()]
+            for label in STAGE1_LABELS:
+                if label not in methods:
+                    continue
+                fa, fb = per_frame_iou(case, tag, label, split), per_frame_iou(case, orig, label, split)
+                pairs = [(fa[f], fb[f]) for f in frames
+                         if f in fa and f in fb and np.isfinite(fa[f]) and np.isfinite(fb[f])]
+                if len(pairs) < 5:
+                    continue
+                d, wins, n, p = paired_stats(*zip(*pairs))
+                print(f"  {case + tag:24s} {split:12s} {window:6s} {label:22s} {d:+8.4f} {wins:4d}/{n:<3d} "
+                      f"{fmt_p(p)}   (A {np.mean([a for a, _ in pairs]):.4f}, B {np.mean([b for _, b in pairs]):.4f})")
 
     # Across datasets: one mean difference per dataset (seed 0), Wilcoxon over datasets.
     print("\nacross datasets (seed 0, one mean dIoU per dataset; Wilcoxon over datasets)")
@@ -358,9 +393,13 @@ def run_flow(case, args):
     """MAMBA-Flow held-out predictions via run_flow.py --heldout (resumable frame cache).
     Returns ({label: {(split, frame): metrics}}, (scale, translate)) or (None, None)."""
     run_name = f"flow{args.tag}"
-    if not (ROOT / "exp" / "flow" / run_name / "dynamics" / "model_ema.pth").is_file():
+    run_dir = ROOT / "exp" / "flow" / run_name
+    if not (run_dir / "shape" / "model_ema.pth").is_file():
         print(f"[{case}] MAMBA-Flow run {run_name} is not trained yet -- skipped", flush=True)
         return None, None
+    if not (run_dir / "dynamics" / "model_ema.pth").is_file():
+        print(f"[{case}] {run_name} has no Stage 2: Stage-1 rows only ([AE], [ctx-mean], [case-mean])",
+              flush=True)
     cmd = [sys.executable, "run_flow.py", "--heldout", "--only", case, "--tag", args.tag,
            "--seed", str(args.seed), "--resolution", str(args.resolution),
            "--max-per-split", str(args.max_per_split)] + (["--smoke"] if args.tag.endswith("_smoke") else [])
@@ -443,8 +482,8 @@ def main():
             for window in sorted({w for _, w, _ in rows}, key=lambda w: (len(w), w)):
                 sel = [(f, ref) for f, w, ref in rows if w == window]
                 if args.method == "flow":
-                    entries = [(lbl, [model.get(lbl, {}).get((split, f)) for f, _ in sel])
-                               for lbl in FLOW_LABELS]
+                    entries = [(lbl, [model[lbl].get((split, f)) for f, _ in sel])
+                               for lbl in FLOW_LABELS if lbl in model]
                 else:
                     entries = [(label, [model.get(f) for f, _ in sel])]
                 if not args.no_baselines:

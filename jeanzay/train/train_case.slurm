@@ -78,6 +78,9 @@ elif [ "$METHOD" = flow ]; then
   [ -n "${FLOW_CASES:-}" ] && FLOW_ARGS+=(--only ${FLOW_CASES//+/ })
   # shellcheck disable=SC2206
   [ -n "${FLOW_SET:-}" ] && for kv in ${FLOW_SET//+/ }; do FLOW_ARGS+=(--set "$kv"); done
+  [ -n "${VARIANT:-}" ] && FLOW_ARGS+=(--variant "$VARIANT")
+  # shellcheck disable=SC2206
+  [ -n "${FLOW_STAGES:-}" ] && FLOW_ARGS+=(--stages ${FLOW_STAGES//+/ })
   timeout --signal=TERM "$(( LEFT - 5 ))m" python run_flow.py "${FLOW_ARGS[@]}"
   RC=$?
 else
