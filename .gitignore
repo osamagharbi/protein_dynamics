@@ -28,3 +28,10 @@ jeanzay/data_prep/env.sh
 jeanzay/train_env/env_train.sh
 jeanzay/train/logs/
 jeanzay/train/state/
+
+# surface-tube JEPA
+surface_jepa/data/
+surface_jepa/runs/
+surface_jepa/results/
+jeanzay/sjepa/env.sh
+jeanzay/sjepa/logs/
