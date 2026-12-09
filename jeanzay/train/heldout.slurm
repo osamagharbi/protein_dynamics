@@ -24,6 +24,7 @@ cd "$REPO/MAMBA-DSR"
 echo "[$(date +%F' '%T)] job $SLURM_JOB_ID on $(hostname): held-out eval CASE=$CASE METHOD=$METHOD MODE=$MODE TAG=$TAG"
 EXTRA=(--tag="$TAG"); [ "$METHOD" = mamba ] && EXTRA+=(--mode="$MODE")
 [ "${MAX_PER_SPLIT:-0}" != 0 ] && EXTRA+=(--max-per-split="$MAX_PER_SPLIT")
+[ "${BLEND:-0}" = 1 ] && EXTRA+=(--blend)
 timeout --signal=TERM "$(( ${WALL_MIN:-600} - 5 ))m" \
   python eval_heldout.py --only "$CASE" --method "$METHOD" --seed "$SEED" --resolution "$RESOLUTION" "${EXTRA[@]}"
 RC=$?

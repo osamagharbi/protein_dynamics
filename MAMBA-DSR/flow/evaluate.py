@@ -42,6 +42,14 @@ LABELS = {"ens": "MAMBA-Flow", "sample": "MAMBA-Flow [sample]", "ref": "MAMBA-Fl
           "ae": "MAMBA-Flow [AE]", "ctxmean": "MAMBA-Flow [ctx-mean]",
           "casemean": "MAMBA-Flow [case-mean]"}
 STAGE2_KEYS = ("ens", "sample", "ref")       # rows that need Stage 2 (absent for Stage-1 variants)
+# Anchored MAMBA-Flow (--blend): signed-distance field (1 - a) * [ref] + a * MAMBA-Flow, i.e. the
+# latent baseline plus a fraction a of what Stage 2 adds. a = 0 is [ref], a = 1 is MAMBA-Flow.
+# The fraction is chosen per evaluation window by leave-one-dataset-out (flow/anchored.py).
+BLEND_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def blend_label(a):
+    return f"MAMBA-Flow anchored a={a:.2f}"
 
 
 # ----------------------------------------------------------------------------- metrics pool
@@ -220,8 +228,9 @@ def _interp_example(off, n, pos_a, frac, c):
     return make_example(off, start + np.arange(c), ctx_tau, [pos_a - start + frac - (c - 1) / 2])
 
 
-def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
-    """Returns {label: {(split, frame): metrics dict or None}} and writes metrics.json."""
+def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=False):
+    """Returns {label: {(split, frame): metrics dict or None}} and writes metrics.json.
+    blend=True: only the anchored blends (BLEND_ALPHAS), in their own directory and cache."""
     from eval_heldout import frame_splits
     spec, available, train, step = case_protocol(case)
     splits, missing, _ = frame_splits(train, available, max_per_split)
@@ -231,6 +240,8 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
         raise SystemExit(f"[heldout] {case} was not encoded by {run_name} (no {lat_path})")
     lat = torch.load(lat_path, map_location="cpu", weights_only=False)
     stage1_only = not (run_dir / "dynamics" / "model_ema.pth").is_file()
+    if blend and stage1_only:
+        raise SystemExit(f"[heldout] --blend needs Stage 2, but {run_name} has no dynamics checkpoint")
     if stage1_only:          # a Stage-1 variant: only the rows that need no Stage 2
         print(f"[heldout] {run_name} has no Stage 2 -> Stage-1 rows only ([AE], [ctx-mean], "
               f"[case-mean])", flush=True)
@@ -247,11 +258,12 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
     pos = {f: j for j, f in enumerate(frames)}
     anchors, center, s, t = lat["anchors"], lat["center"], lat["s"], lat["t"]
     c_test = min(cfg["ctx_test"], n)
-    root = RECON / f"MAMBA-Flow_{case}_{run_name}_heldout"
+    root = RECON / f"MAMBA-Flow_{case}_{run_name}_{'blend' if blend else 'heldout'}"
     cache = root / "frame_results"
     cache.mkdir(parents=True, exist_ok=True)
     fp = _fingerprint(run_dir, {"resolution": cfg["resolution"], "samples": cfg["n_samples"],
-                                "flow_steps": cfg["flow_steps"], "ctx_test": c_test, "seed": seed})
+                                "flow_steps": cfg["flow_steps"], "ctx_test": c_test, "seed": seed,
+                                **({"blend": list(BLEND_ALPHAS)} if blend else {})})
     fp_ae = _fingerprint(run_dir, {"resolution": cfg["resolution"], "kind": "ae",
                                    "draws": cfg["encode_draws"], "n_enc": cfg["n_enc"]})
     fp_ae.pop("dynamics", None)
@@ -326,12 +338,32 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0):
                         continue
                     vols = mesher.sdf(samples[:, bi, mi], anchors, center)
                     vref = mesher.sdf(ref[bi, mi][None], anchors, center)[0]
-                    preds = {"ens": mesher.marching_cubes(vols.mean(0)),
-                             "sample": mesher.marching_cubes(vols[0]),
-                             "ref": mesher.marching_cubes(vref)}
+                    if blend:
+                        vens = vols.mean(0)
+                        preds = {f"a{a:.2f}": mesher.marching_cubes((1 - a) * vref + a * vens)
+                                 for a in BLEND_ALPHAS}
+                    else:
+                        preds = {"ens": mesher.marching_cubes(vols.mean(0)),
+                                 "sample": mesher.marching_cubes(vols[0]),
+                                 "ref": mesher.marching_cubes(vref)}
                     pool.submit((gt_path(f), s, t, cfg["resolution"], preds), store((split, f)))
             print(f"[heldout] {case}: sampled {min(i + cfg['seq_batch'], len(items))}/{len(items)} "
                   f"sequences of this layout", flush=True)
+
+    if blend:
+        pool.close()
+        out, rows = {blend_label(a): {} for a in BLEND_ALPHAS}, []
+        for split, tgts, _ in seqs:
+            for f in tgts:
+                m = results.get((split, f), {})
+                for a in BLEND_ALPHAS:
+                    got = m.get(f"a{a:.2f}") or {}
+                    out[blend_label(a)][(split, f)] = got
+                    rows.append({"split": split, "frame_index": f, "method": blend_label(a), "alpha": a, **got})
+        write_json(root / "metrics.json", {"case": case, "run": run_name, "kind": "blend",
+                                           "alphas": list(BLEND_ALPHAS), "fingerprint": fp, "results": rows})
+        shutil.rmtree(root / "tmp", ignore_errors=True)
+        return out
 
     # 2) autoencoder oracle, once per frame
     all_frames = sorted({f for _, tgts, _ in seqs for f in tgts})
