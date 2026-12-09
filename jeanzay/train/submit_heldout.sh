@@ -20,6 +20,7 @@
 #  Already-finished evaluations are skipped (DONE marker), so re-running is cheap.
 #  VARIANT=local METHOD=flow ./jeanzay/train/submit_heldout.sh  # Stage-1 variant run flow_vlocal
 #  BLEND=1 METHOD=flow VARIANT=local ./jeanzay/train/submit_heldout.sh   # anchored MAMBA-Flow blends
+#  BLEND=ctx METHOD=flow VARIANT=local ./jeanzay/train/submit_heldout.sh # control: same blend, no Stage 2
 #     then: cd MAMBA-DSR && python eval_heldout.py --anchored-report --tag _vlocal
 #  REDO=1 clears the DONE markers first (after an evaluator change; finished frames stay cached):
 #     REDO=1 METHOD=flow ./jeanzay/train/submit_heldout.sh
@@ -33,7 +34,9 @@ SEED="${SEED:-0}"; NCHAIN="${NCHAIN:-2}"; QOS="${QOS:-qos_gpu-t3}"; TIME="${TIME
 TAG=""; [ "$SEED" != 0 ] && TAG="_s$SEED"
 if [ -n "${VARIANT:-}" ]; then TAG="${TAG}_v$VARIANT"; fi     # MAMBA-Flow Stage-1 variant run
 if [ "$METHOD" = dsr ] || [ "$METHOD" = flow ]; then MODE=extrapolate; fi
-if [ "${BLEND:-0}" = 1 ] && [ "$METHOD" != flow ]; then echo "BLEND=1 needs METHOD=flow"; exit 1; fi
+BLEND="${BLEND:-0}"; [ "$BLEND" = 1 ] && BLEND=flow
+case "$BLEND" in 0|flow|ctx) ;; *) echo "BLEND must be 1 (= flow) or ctx"; exit 1 ;; esac
+if [ "$BLEND" != 0 ] && [ "$METHOD" != flow ]; then echo "BLEND needs METHOD=flow"; exit 1; fi
 if [ "${SMOKE:-0}" = 1 ]; then TAG="${TAG}_smoke"; QOS=qos_gpu-dev; TIME=00:30:00; NCHAIN=1; export MAX_PER_SPLIT=2; fi
 SUFFIX=""; [ "$MODE" != extrapolate ] && SUFFIX="_$MODE"
 wall_min() { IFS=: read -r h m _ <<<"$1"; echo $(( 10#$h * 60 + 10#$m )); }
@@ -54,7 +57,8 @@ fi
 [ -n "$CASES" ] || { echo "no finished training runs found"; exit 1; }
 
 for CASE in $CASES; do
-  if [ "${BLEND:-0}" = 1 ]; then NAME="blend_${METHOD}_${CASE}${TAG}"
+  if [ "$BLEND" = flow ]; then NAME="blend_${METHOD}_${CASE}${TAG}"
+  elif [ "$BLEND" = ctx ]; then NAME="blendctx_${METHOD}_${CASE}${TAG}"
   elif [ "$METHOD" = dsr ] || [ "$METHOD" = flow ]; then NAME="heldout_${METHOD}_${CASE}${TAG}"
   else NAME="heldout_${CASE}${TAG}${SUFFIX}"; fi
   LOGDIR="$REPO/jeanzay/train/logs/$NAME"; mkdir -p "$LOGDIR"
@@ -63,7 +67,7 @@ for CASE in $CASES; do
   for ((i = 1; i <= NCHAIN; i++)); do
     CMD=(sbatch --parsable --job-name="$NAME" --qos="$QOS" --time="$TIME"
          ${CONSTRAINT:+--constraint=$CONSTRAINT} $DEP --output="$LOGDIR/%j.out"
-         --export=ALL,CASE="$CASE",SEED="$SEED",TAG="$TAG",METHOD="$METHOD",MODE="$MODE",NAME="$NAME",REPO="$REPO",WALL_MIN="$(wall_min "$TIME")",MAX_PER_SPLIT="${MAX_PER_SPLIT:-0}",BLEND="${BLEND:-0}"
+         --export=ALL,CASE="$CASE",SEED="$SEED",TAG="$TAG",METHOD="$METHOD",MODE="$MODE",NAME="$NAME",REPO="$REPO",WALL_MIN="$(wall_min "$TIME")",MAX_PER_SPLIT="${MAX_PER_SPLIT:-0}",BLEND="$BLEND"
          "$HERE/heldout.slurm")
     if [ "${DRY:-0}" = 1 ]; then echo "${CMD[*]}"; JID="DRY$i"; else JID=$("${CMD[@]}"); fi
     IDS+=("$JID"); DEP="--dependency=afterany:$JID"

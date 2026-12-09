@@ -48,6 +48,8 @@ Methods:
     python eval_heldout.py --report      # every result + seed mean/sd + paired per-frame tests
     python eval_heldout.py --only adk_dims --method flow --blend --tag _vlocal
                                          # anchored MAMBA-Flow: [ref] + a*(MAMBA-Flow - [ref]), a grid
+    python eval_heldout.py --only adk_dims --method flow --blend ctx --tag _vlocal
+                                         # control: [ref] + a*([ctx-mean] - [ref]), no Stage 2
     python eval_heldout.py --anchored-report --tag _vlocal
                                          # a chosen per window by leave-one-dataset-out vs DSR/copy
 Output: exp/heldout_summary/<run>.csv (one row per split/window x {method, baseline}).
@@ -407,7 +409,7 @@ def run_flow(case, args):
     cmd = [sys.executable, "run_flow.py", "--heldout", "--only", case, "--tag", args.tag,
            "--seed", str(args.seed), "--resolution", str(args.resolution),
            "--max-per-split", str(args.max_per_split)] + (["--smoke"] if args.tag.endswith("_smoke") else []) \
-        + (["--blend"] if args.blend else [])
+        + ([f"--blend={args.blend}"] if args.blend else [])
     if subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpu)).returncode:
         return None, None
     if args.blend:
@@ -433,8 +435,9 @@ def main():
     ap.add_argument("--splits", nargs="+", default=SPLIT_ORDER)
     ap.add_argument("--max-per-split", type=int, default=0, help="Quick test: frames per split (0 = all).")
     ap.add_argument("--no-baselines", action="store_true")
-    ap.add_argument("--blend", action="store_true",
-                    help="--method flow only: anchored blends (flow/anchored.py), no summary csv")
+    ap.add_argument("--blend", nargs="?", const="flow", choices=["flow", "ctx"], default=None,
+                    help="--method flow only: anchored blends (flow), or the no-Stage-2 control blends "
+                         "(ctx), see flow/anchored.py; no summary csv")
     ap.add_argument("--anchored-report", action="store_true",
                     help="choose the blend fraction per window (leave-one-dataset-out) for run flow<tag>, "
                          "compare with DSR (seed-0 held-out) and copy, apply the fixed rule; then exit")
@@ -478,8 +481,9 @@ def main():
                 if model is None:
                     failed.append(case)
                 else:
-                    print(f"[{case}] anchored blends done -> reconstructions/MAMBA-Flow_{case}_flow{args.tag}"
-                          f"_blend/metrics.json (summary: python eval_heldout.py --anchored-report "
+                    print(f"[{case}] {args.blend} blends done -> reconstructions/MAMBA-Flow_{case}_flow{args.tag}"
+                          f"_{'blend' if args.blend == 'flow' else 'blendctx'}/metrics.json "
+                          f"(summary: python eval_heldout.py --anchored-report "
                           f"--tag={args.tag})")
                 continue
         elif args.method == "dsr":

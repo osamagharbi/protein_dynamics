@@ -141,8 +141,9 @@ def main():
     ap.add_argument("--metric-workers", type=int, default=None)
     ap.add_argument("--heldout", action="store_true", help="held-out evaluation of --only cases")
     ap.add_argument("--max-per-split", type=int, default=0)
-    ap.add_argument("--blend", action="store_true",
-                    help="with --heldout: anchored MAMBA-Flow blends [ref] + a*(MAMBA-Flow - [ref]) only")
+    ap.add_argument("--blend", nargs="?", const="flow", choices=["flow", "ctx"], default=None,
+                    help="with --heldout: anchored blends [ref] + a*(MAMBA-Flow - [ref]) only (flow), or the "
+                         "control [ref] + a*([ctx-mean] - [ref]) without Stage 2 (ctx)")
     ap.add_argument("--check", action="store_true", help="validate data and print the plan, then exit")
     ap.add_argument("--resume", action="store_true", help="accepted for symmetry; stages always resume")
     args = ap.parse_args()

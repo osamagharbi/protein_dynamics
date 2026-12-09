@@ -45,11 +45,14 @@ STAGE2_KEYS = ("ens", "sample", "ref")       # rows that need Stage 2 (absent fo
 # Anchored MAMBA-Flow (--blend): signed-distance field (1 - a) * [ref] + a * MAMBA-Flow, i.e. the
 # latent baseline plus a fraction a of what Stage 2 adds. a = 0 is [ref], a = 1 is MAMBA-Flow.
 # The fraction is chosen per evaluation window by leave-one-dataset-out (flow/anchored.py).
+# Control (--blend ctx): the same blend with [ctx-mean] (mean latent of the context frames) in place
+# of MAMBA-Flow -- no Stage 2. If it does as well, the gain is averaging, not the time model.
 BLEND_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
+BLEND_DIRS = {"flow": "blend", "ctx": "blendctx"}
 
 
-def blend_label(a):
-    return f"MAMBA-Flow anchored a={a:.2f}"
+def blend_label(a, kind="flow"):
+    return f"MAMBA-Flow anchored a={a:.2f}" if kind == "flow" else f"anchored control [ctx-mean] a={a:.2f}"
 
 
 # ----------------------------------------------------------------------------- metrics pool
@@ -230,7 +233,10 @@ def _interp_example(off, n, pos_a, frac, c):
 
 def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=False):
     """Returns {label: {(split, frame): metrics dict or None}} and writes metrics.json.
-    blend=True: only the anchored blends (BLEND_ALPHAS), in their own directory and cache."""
+    blend="flow": only the anchored blends [ref] / MAMBA-Flow (BLEND_ALPHAS), own directory and cache;
+    blend="ctx": the control blends [ref] / [ctx-mean] (no Stage-2 sampling)."""
+    if blend is True:
+        blend = "flow"
     from eval_heldout import frame_splits
     spec, available, train, step = case_protocol(case)
     splits, missing, _ = frame_splits(train, available, max_per_split)
@@ -258,12 +264,13 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=Fals
     pos = {f: j for j, f in enumerate(frames)}
     anchors, center, s, t = lat["anchors"], lat["center"], lat["s"], lat["t"]
     c_test = min(cfg["ctx_test"], n)
-    root = RECON / f"MAMBA-Flow_{case}_{run_name}_{'blend' if blend else 'heldout'}"
+    root = RECON / f"MAMBA-Flow_{case}_{run_name}_{BLEND_DIRS[blend] if blend else 'heldout'}"
     cache = root / "frame_results"
     cache.mkdir(parents=True, exist_ok=True)
     fp = _fingerprint(run_dir, {"resolution": cfg["resolution"], "samples": cfg["n_samples"],
                                 "flow_steps": cfg["flow_steps"], "ctx_test": c_test, "seed": seed,
-                                **({"blend": list(BLEND_ALPHAS)} if blend else {})})
+                                **({"blend": list(BLEND_ALPHAS)} if blend == "flow" else {}),
+                                **({"blend": list(BLEND_ALPHAS), "kind": "ctx"} if blend == "ctx" else {})})
     fp_ae = _fingerprint(run_dir, {"resolution": cfg["resolution"], "kind": "ae",
                                    "draws": cfg["encode_draws"], "n_enc": cfg["n_enc"]})
     fp_ae.pop("dynamics", None)
@@ -293,6 +300,8 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=Fals
           + ", ".join(f"{k} {len(v)} (no GT {missing[k]})" for k, v in splits.items())
           + f"; {cfg['n_samples']} samples x {cfg['flow_steps']} flow steps, context {c_test}", flush=True)
 
+    z_all = lat["z"].float()
+    ctx_sdf = {}                               # context start -> SDF of the context-mean latent (--blend ctx)
     results = {}
     ae_results = {}
     base_results = {}
@@ -329,20 +338,31 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=Fals
     for items in groups.values():
         for i in range(0, len(items), cfg["seq_batch"]):
             chunk = items[i:i + cfg["seq_batch"]]
-            samples, ref = sample_targets(dyn, bank, [it[2] for it in chunk], [ci] * len(chunk),
-                                          [step] * len(chunk), dck["res_scale"], cfg["n_samples"],
-                                          cfg["flow_steps"], seed=seed + i)
+            if blend == "ctx":       # only the latent baseline is needed: zero flow steps, no network call
+                samples, ref = sample_targets(dyn, bank, [it[2] for it in chunk], [ci] * len(chunk),
+                                              [step] * len(chunk), dck["res_scale"], 1, 0, seed=seed + i)
+            else:
+                samples, ref = sample_targets(dyn, bank, [it[2] for it in chunk], [ci] * len(chunk),
+                                              [step] * len(chunk), dck["res_scale"], cfg["n_samples"],
+                                              cfg["flow_steps"], seed=seed + i)
             for bi, (split, tgts, _) in enumerate(chunk):
                 for mi, f in enumerate(tgts):
                     if (split, f) in results:
                         continue
-                    vols = mesher.sdf(samples[:, bi, mi], anchors, center)
                     vref = mesher.sdf(ref[bi, mi][None], anchors, center)[0]
-                    if blend:
-                        vens = vols.mean(0)
+                    if blend == "ctx":
+                        st = ctx_start[(split, f)]
+                        if st not in ctx_sdf:
+                            ctx_sdf[st] = mesher.sdf(z_all[st:st + c_test].mean(0)[None], anchors, center)[0]
+                        vctx = ctx_sdf[st]
+                        preds = {f"a{a:.2f}": mesher.marching_cubes((1 - a) * vref + a * vctx)
+                                 for a in BLEND_ALPHAS}
+                    elif blend:
+                        vens = mesher.sdf(samples[:, bi, mi], anchors, center).mean(0)
                         preds = {f"a{a:.2f}": mesher.marching_cubes((1 - a) * vref + a * vens)
                                  for a in BLEND_ALPHAS}
                     else:
+                        vols = mesher.sdf(samples[:, bi, mi], anchors, center)
                         preds = {"ens": mesher.marching_cubes(vols.mean(0)),
                                  "sample": mesher.marching_cubes(vols[0]),
                                  "ref": mesher.marching_cubes(vref)}
@@ -352,15 +372,16 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=Fals
 
     if blend:
         pool.close()
-        out, rows = {blend_label(a): {} for a in BLEND_ALPHAS}, []
+        out, rows = {blend_label(a, blend): {} for a in BLEND_ALPHAS}, []
         for split, tgts, _ in seqs:
             for f in tgts:
                 m = results.get((split, f), {})
                 for a in BLEND_ALPHAS:
                     got = m.get(f"a{a:.2f}") or {}
-                    out[blend_label(a)][(split, f)] = got
-                    rows.append({"split": split, "frame_index": f, "method": blend_label(a), "alpha": a, **got})
-        write_json(root / "metrics.json", {"case": case, "run": run_name, "kind": "blend",
+                    out[blend_label(a, blend)][(split, f)] = got
+                    rows.append({"split": split, "frame_index": f, "method": blend_label(a, blend), "alpha": a,
+                                 **got})
+        write_json(root / "metrics.json", {"case": case, "run": run_name, "kind": f"blend-{blend}",
                                            "alphas": list(BLEND_ALPHAS), "fingerprint": fp, "results": rows})
         shutil.rmtree(root / "tmp", ignore_errors=True)
         return out
@@ -382,7 +403,6 @@ def eval_heldout(cfg, run_dir, run_name, case, seed, max_per_split=0, blend=Fals
         pool.submit((gt_path(f), s, t, cfg["resolution"], {"ae": mesher.marching_cubes(vol)}), store(("ae", f)))
 
     # 3) latent-mean baselines (Stage 1 only): context mean and whole-trajectory mean
-    z_all = lat["z"].float()
     case_mesh, ctx_mesh = None, {}
     for split, tgts, _ in seqs:
         for f in tgts:
