@@ -20,6 +20,9 @@ STATE_DIR="$REPO/jeanzay/train/state/$NAME"; mkdir -p "$STATE_DIR"
 [ -e "$STATE_DIR/DONE" ] && { echo "[$CASE] held-out evaluation already complete"; exit 0; }
 
 source "$REPO/jeanzay/train_env/env_train.sh"
+# temp files (metric workers export OBJ meshes) go to the job's scratch, not the node's small
+# shared /tmp: blendctx jobs died with "No space left on device" there on 2026-12-09
+export TMPDIR="${JOBSCRATCH:-${SCRATCH:-/tmp}}"; mkdir -p "$TMPDIR"
 cd "$REPO/MAMBA-DSR"
 echo "[$(date +%F' '%T)] job $SLURM_JOB_ID on $(hostname): held-out eval CASE=$CASE METHOD=$METHOD MODE=$MODE TAG=$TAG"
 EXTRA=(--tag="$TAG"); [ "$METHOD" = mamba ] && EXTRA+=(--mode="$MODE")

@@ -38,6 +38,9 @@ if [ -e "$STATE_DIR/DONE" ];   then echo "[$CASE] already complete -- nothing to
 if [ -e "$STATE_DIR/FAILED" ]; then echo "[$CASE] an earlier link FAILED (see $STATE_DIR/FAILED) -- skipping"; exit 0; fi
 
 source "$REPO/jeanzay/train_env/env_train.sh"
+# temp files (metric workers export OBJ meshes) go to the job's scratch, not the node's small
+# shared /tmp: blendctx jobs died with "No space left on device" there on 2026-12-09
+export TMPDIR="${JOBSCRATCH:-${SCRATCH:-/tmp}}"; mkdir -p "$TMPDIR"
 cd "$REPO/MAMBA-DSR"
 echo "[$(date +%F' '%T)] job $SLURM_JOB_ID on $(hostname): METHOD=$METHOD CASE=$CASE SEED=$SEED TAG=$TAG"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
